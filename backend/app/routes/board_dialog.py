@@ -20,13 +20,14 @@ from pathlib import Path
 
 import httpx
 from celery import Celery
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Query
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from starlette.datastructures import UploadFile
 
 from app.db import connect
-from app.deps import CurrentUser
+from app.deps import CurrentUser, get_current_user
 from app.routes.files import verify_session
 
 
@@ -207,26 +208,51 @@ async def abort_job(user: CurrentUser = Depends(verify_session),
         content = {"ok": False, "output": resp.text[:500]}
     return JSONResponse(status_code=resp.status_code, content=content)
 
-@router.get("/jobs/status")
-def get_job_status(user: CurrentUser = Depends(verify_session),
-                   target: dict = Depends(get_target)):
-    with connect() as conn:
-        row = conn.execute(
-            "SELECT j.job_id, j.status_id, s.status_name, j.error_message "
-            "FROM jobs j LEFT JOIN statuses s ON s.status_id = j.status_id "
-            "WHERE j.board_session_id = %s "
-            "LIMIT 1",
-            (target["board_session_id"],),
-        ).fetchone()
-    if row is None:
-        return {"job_id": None, "status": None}   # в этой сессии ещё не было прошивки
-    job_id, status_id, status, error_message = row
-    return {
-        "job_id": str(job_id),
-        "status_id": status_id,
-        "status": status,
-        "error_message": error_message,
-    }
+async def _stream_agent_video(url: str, token: str):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5.0)) as client:
+        try:
+            async with client.stream(
+                "GET",
+                f"{url}/video",
+                headers={"Authorization": f"Bearer {token}"},
+            ) as resp:
+                if resp.status_code != 200:
+                    raise HTTPException(502, "Камера на компьютере с платой недоступна")
+                async for chunk in resp.aiter_bytes(chunk_size=4096):
+                    yield chunk
+        except httpx.RequestError:
+           return
+
+
+
+@session_router.get("/video")
+async def get_board_video(
+    b_session_id: int = Query(..., alias="session_id"),
+    token: str = Query(...),
+):
+    get_current_user(creds=HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), x_session_id=None)
+    board = get_board_session(b_session_id=b_session_id)
+    target = get_target(board=board)
+
+    return StreamingResponse(
+        _stream_agent_video(target["url"], target["token"]),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+
+@session_router.get("/watch", response_class=HTMLResponse)
+def watch_page(session_id: int, token: str):
+    return f"""
+    <html>
+      <body style="background:#111; color:#fff; text-align:center; font-family:sans-serif;">
+        <h2>Трансляция через основной сервер (:8080)</h2>
+        <img src="/board/video?session_id={session_id}&token={token}" style="max-width:90%; border:2px solid #0f0;" />
+      </body>
+    </html>
+    """
+
 
 SESSION_IDLE_TIMEOUT = 3600
 SESSION_CLEANUP_INTERVAL = 30

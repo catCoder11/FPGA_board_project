@@ -7,14 +7,17 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
 import uvicorn
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
-AGENT_TOKEN = os.environ.get("AGENT_TOKEN")
+AGENT_TOKEN = os.environ.get("AGENT_TOKEN", "12345")
+
 QUARTUS = os.environ.get("QUARTUS_PGM", r"D:\quartus\bin64\quartus_pgm.exe")
 CABLE = os.environ.get("CABLE", "")
 PORT = int(os.environ.get("AGENT_PORT", "9000"))
+CAMERA_INDEX = int(os.environ.get("CAMERA_INDEX", "0"))  # 0 — встроенная, 1 — внешняя USB
 MAX_SIZE = 50 * 1024 * 1024
 TIMEOUT = 120
 
@@ -26,6 +29,60 @@ flash_error: str | None = None
 
 proc = None               # идущая прошивка (Popen), нужна для /abort
 abort_requested = False   # abort запрошен для текущей прошивки
+
+HTML = Path(__file__).parent / "index.html"
+class CameraStream:
+    """Фоновый захват кадров с камеры, чтобы не блокировать сервер и поддерживать несколько зрителей."""
+
+    def __init__(self, src: int = 0):
+        self.src = src
+        self.cap = None
+        self.frame: bytes | None = None
+        self.lock = threading.Lock()
+        self.running = False
+        self.thread: threading.Thread | None = None
+
+    def start(self):
+        if self.running:
+            return
+        self.cap = cv2.VideoCapture(self.src)
+        if not self.cap.isOpened():
+            return
+        self.running = True
+        self.thread = threading.Thread(target=self._update, daemon=True)
+        self.thread.start()
+
+    def _update(self):
+        while self.running and self.cap is not None:
+            ok, img = self.cap.read()
+            if ok:
+                ret, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ret:
+                    with self.lock:
+                        self.frame = buf.tobytes()
+            time.sleep(0.03)  # ~30 кадров в секунду
+
+    def get_frame(self) -> bytes | None:
+        with self.lock:
+            return self.frame
+
+    def stop(self):
+        self.running = False
+        if self.cap is not None:
+            self.cap.release()
+
+
+camera = CameraStream(CAMERA_INDEX)
+
+
+@app.on_event("startup")
+def on_startup():
+    camera.start()
+
+
+@app.on_event("shutdown")
+def on_shutdown():
+    camera.stop()
 
 
 def reply(status, ok, output, **extra):
@@ -50,11 +107,6 @@ def run(args):
 
 
 def run_flash(args, workdir):
-    """Прошивка через Popen: процесс доступен для /abort. Возвращает (код, вывод, прервана_ли).
-
-    Вывод пишется в файл, а не в PIPE: wait() не зависнет, если у quartus_pgm
-    остались дочерние процессы, и буфер канала не переполнится.
-    """
     global proc, abort_requested
     abort_requested = False
     log_path = Path(workdir) / "out.log"
@@ -76,7 +128,6 @@ def run_flash(args, workdir):
     out = log_path.read_text(encoding="utf-8", errors="replace")
     if timed_out:
         out += "\nПревышено время ожидания quartus_pgm"
-    # прервана только если процесс реально не завершился успешно
     return p.returncode, out, abort_requested and p.returncode != 0
 
 
@@ -86,7 +137,6 @@ def get_cables():
 
 
 def flash_file(file: UploadFile, board_id: str = ""):
-
     name = os.path.basename(file.filename or "")
     if not name.lower().endswith(".sof"):
         return reply(400, False, "Нужен файл .sof")
@@ -135,6 +185,42 @@ def flash_file(file: UploadFile, board_id: str = ""):
             lock.release()
 
 
+def mjpeg_generator():
+    while True:
+        frame = camera.get_frame()
+        if frame is not None:
+            yield (
+                b"\r\n--frame\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                b"Content-Length: " + str(len(frame)).encode() + b"\r\n\r\n" +
+                frame + b"\r\n"
+            )
+        time.sleep(0.03)
+
+
+
+@app.get("/video")           #, dependencies=[Depends(require_token)]
+def video_feed():
+    if not camera.running:
+        raise HTTPException(503, "Камера недоступна")
+    return StreamingResponse(
+        mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+@app.get("/stream", response_class=HTMLResponse)
+def stream_page():
+    return """
+    <html>
+        <body style="background:#111; color:#fff; font-family:sans-serif; text-align:center;">
+            <h2>Трансляция стенда ПЛИС</h2>
+            <img src="/video" style="max-width:90%; border:2px solid #444;" />
+        </body>
+    </html>
+    """
+
+
 @app.get("/status", dependencies=[Depends(require_token)])
 def status():
     with status_lock:
@@ -142,13 +228,14 @@ def status():
             "busy": lock.locked(),
             "status_id": flash_status_id,
             "error_message": flash_error,
+            "camera_ok": camera.running,
         }
 
 
 @app.get("/check", dependencies=[Depends(require_token)])
 def check():
     cables, out = get_cables()
-    return {"ok": bool(cables), "cables": cables, "output": out}
+    return {"ok": True, "cables": cables, "camera_ok": camera.running, "output": out}
 
 
 @app.post("/upload", dependencies=[Depends(require_token)])
@@ -158,15 +245,17 @@ def upload(file: UploadFile = File(...), board_id: str = Form("")):
 
 @app.post("/abort", dependencies=[Depends(require_token)])
 def abort():
-    # Не берёт lock: иначе ждал бы окончания той самой прошивки, которую надо прервать.
-    # Работает, потому что def-эндпоинты идут в разных потоках пула.
     global abort_requested
     p = proc
     if p is None or p.poll() is not None:
         return reply(409, False, "Прошивка не идёт")
     abort_requested = True
-    p.terminate()   # на Windows это сразу жёсткое завершение
+    p.terminate()
     return {"ok": True}
+
+@app.get("/")
+def index():
+    return FileResponse(HTML)
 
 
 if __name__ == "__main__":

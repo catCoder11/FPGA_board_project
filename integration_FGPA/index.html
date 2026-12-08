@@ -1,25 +1,100 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Прошивка ПЛИС</title>
-<h2>Прошивка ПЛИС</h2>
-<button onclick="check()">Проверить программатор</button>
+<title>Стенд ПЛИС</title>
+<style>
+  body { font-family: sans-serif; max-width: 900px; margin: 20px auto; padding: 0 15px; }
+  .row { margin-bottom: 12px; }
+  img { max-width: 100%; border: 1px solid #ccc; background: #111; display: block; margin-top: 8px; }
+  pre { background: #f4f4f4; padding: 10px; border-radius: 4px; white-space: pre-wrap; }
+</style>
+
+<h2>Управление стендом ПЛИС</h2>
+
+<div class="row">
+  <label>Токен агента: <input type="password" id="token" placeholder="Введите AGENT_TOKEN"></label>
+  <button onclick="check()">Проверить стенд</button>
+  <button onclick="getStatus()">Статус</button>
+</div>
+
 <hr>
-<input type="file" id="f" accept=".sof">
-<button onclick="flash()">Прошить</button>
-<pre id="out"></pre>
+
+<div class="row">
+  <input type="file" id="f" accept=".sof">
+  <button onclick="flash()">Прошить</button>
+  <button onclick="abortFlash()">Прервать прошивку</button>
+</div>
+
+<h3>Прямая трансляция с камеры</h3>
+<img id="cam" src="/video" alt="Камера недоступна или не запущена">
+
+<h3>Вывод</h3>
+<pre id="out">Ожидание действий...</pre>
+
 <script>
+// Сохраняем токен в браузере, чтобы не вводить каждый раз
+const tokenInput = document.getElementById('token');
+tokenInput.value = localStorage.getItem('agent_token') || '';
+tokenInput.addEventListener('input', () => localStorage.setItem('agent_token', tokenInput.value));
+
+function authHeaders() {
+  return { 'Authorization': 'Bearer ' + tokenInput.value.trim() };
+}
+
+async function apiFetch(url, options = {}) {
+  options.headers = { ...authHeaders(), ...(options.headers || {}) };
+  const res = await fetch(url, options);
+  if (res.status === 401) {
+    throw new Error('Ошибка 401: неверный или пустой токен');
+  }
+  return res.json();
+}
+
 async function check() {
   out.textContent = 'Проверяю...';
-  const j = await (await fetch('/check')).json();
-  out.textContent = (j.ok ? 'ПРОГРАММАТОР ВИДЕН' : 'ПРОГРАММАТОР НЕ НАЙДЕН') + '\n\n' + j.output;
+  try {
+    const j = await apiFetch('/check');
+    const prog = j.ok ? 'ПРОГРАММАТОР ВИДЕН' : 'ПРОГРАММАТОР НЕ НАЙДЕН';
+    const cam = j.camera_ok ? 'КАМЕРА РАБОТАЕТ' : 'КАМЕРА ОТКЛЮЧЕНА';
+    out.textContent = `${prog} | ${cam}\n\n${j.output}`;
+  } catch (e) {
+    out.textContent = e.message;
+  }
+}
+
+async function getStatus() {
+  try {
+    const j = await apiFetch('/status');
+    const states = { 1: 'Идёт прошивка', 2: 'Успешно завершена', 3: 'Ошибка / прервана' };
+    out.textContent =
+      `Занята: ${j.busy ? 'Да' : 'Нет'}\n` +
+      `Состояние: ${states[j.status_id] || 'Не запускалась'}\n` +
+      `Камера: ${j.camera_ok ? 'ОК' : 'Нет сигнала'}\n` +
+      (j.error_message ? `Ошибка: ${j.error_message}` : '');
+  } catch (e) {
+    out.textContent = e.message;
+  }
 }
 
 async function flash() {
-  if (!f.files[0]) { out.textContent = 'Выберите файл'; return; }
+  if (!f.files[0]) { out.textContent = 'Выберите файл .sof'; return; }
   const fd = new FormData();
   fd.append('file', f.files[0]);
   out.textContent = 'Прошиваю...';
-  const j = await (await fetch('/flash', {method: 'POST', body: fd})).json();
-  out.textContent = (j.ok ? 'УСПЕХ' : 'ОШИБКА') + '\n\n' + j.output;
+  try {
+    const j = await apiFetch('/upload', { method: 'POST', body: fd });
+    const title = j.aborted ? 'ПРЕРВАНО' : (j.ok ? `УСПЕХ (${j.seconds} с)` : 'ОШИБКА');
+    out.textContent = `${title}\n\n${j.output}`;
+  } catch (e) {
+    out.textContent = e.message;
+  }
+}
+
+async function abortFlash() {
+  try {
+    const j = await apiFetch('/abort', { method: 'POST' });
+    out.textContent = j.ok ? 'Запрос на прерывание отправлен...' : j.output;
+  } catch (e) {
+    out.textContent = e.message;
+  }
 }
 </script>

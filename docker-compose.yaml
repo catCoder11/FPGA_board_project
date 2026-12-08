@@ -32,6 +32,8 @@ services:
       target: dev
       args:
         PYTHON_VERSION: ${PYTHON_VERSION}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     # Автоперезапуск при изменении кода, только для разработки
     command: uvicorn app.main:app --host ${APP_HOST} --port ${APP_PORT} --reload
     ports:
