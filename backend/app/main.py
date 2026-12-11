@@ -1,7 +1,7 @@
 from fastapi import Depends, FastAPI
-from app.routes import auth, board_dialog, boards
+from app.routes import auth, board_dialog
 app = FastAPI()
 app.include_router(auth.router)
-app.include_router(boards.router)
+#app.include_router(boards.router)
 app.include_router(board_dialog.session_router)
 app.include_router(board_dialog.router, dependencies=[Depends(board_dialog.refresh_board_session)])
