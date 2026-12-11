@@ -26,9 +26,7 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
 from app.db import connect
-from app.deps import CurrentUser
-from app.routes.files import verify_session
-
+from app.deps import CurrentUser, get_current_user
 
 router = APIRouter(prefix="/board")
 session_router = APIRouter(prefix="/board")
@@ -143,7 +141,7 @@ async def send_to_board(target: dict, file: UploadFile) -> JSONResponse:
         }
     },
 )
-async def create_job(request: Request, user: CurrentUser = Depends(verify_session),
+async def create_job(request: Request, user: CurrentUser = Depends(get_current_user),
                      target: dict = Depends(get_target)):
     form = await request.form()
     try:
@@ -185,7 +183,7 @@ ABORT_TIMEOUT = float(os.environ.get("ABORT_TIMEOUT", "10"))   # abort долж�
 
 
 @router.post("/abort")
-async def abort_job(user: CurrentUser = Depends(verify_session),
+async def abort_job(user: CurrentUser = Depends(get_current_user),
                     target: dict = Depends(get_target)):
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(ABORT_TIMEOUT, connect=5.0)) as client:
@@ -208,7 +206,7 @@ async def abort_job(user: CurrentUser = Depends(verify_session),
     return JSONResponse(status_code=resp.status_code, content=content)
 
 @router.get("/jobs/status")
-def get_job_status(user: CurrentUser = Depends(verify_session),
+def get_job_status(user: CurrentUser = Depends(get_current_user),
                    target: dict = Depends(get_target)):
     with connect() as conn:
         row = conn.execute(
@@ -258,7 +256,7 @@ def delete_board_session(conn, session_id: int) -> None:
     conn.execute("DELETE FROM board_sessions WHERE board_session_id = %s", (session_id,))
 
 
-def get_site_user_id(user: CurrentUser = Depends(verify_session)) -> int:
+def get_site_user_id(user: CurrentUser = Depends(get_current_user)) -> int:
     return user.user_id
 
 
