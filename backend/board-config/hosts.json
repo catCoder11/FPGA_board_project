@@ -1,0 +1,8 @@
+[
+  {
+    "board_code": "board-1",
+    "board_url": "http://host.docker.internal:9000",
+    "board_token": "12345",
+    "is_enabled": true
+  }
+]
