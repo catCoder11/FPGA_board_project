@@ -14,6 +14,8 @@ x-board-task: &board-task
     target: prod
     args:
       PYTHON_VERSION: ${PYTHON_VERSION}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   environment: *board-environment
   volumes:
     - ./backend/board-config:/board-config:ro
@@ -24,6 +26,7 @@ x-board-task: &board-task
     migrate:
       condition: service_completed_successfully
   restart: unless-stopped
+
 
 services:
   backend:

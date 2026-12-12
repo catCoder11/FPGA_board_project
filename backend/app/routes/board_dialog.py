@@ -392,14 +392,15 @@ def check_boards():
     for board_code, available in asyncio.run(probe_boards(hosts)):
         with connect() as conn:
             row = conn.execute(
-                """UPDATE boards SET
-                   failed_checks = CASE WHEN %s THEN 0 ELSE LEAST(failed_checks + 1, %s) END,
+                """INSERT INTO boards (board_code, is_available, failed_checks)
+                   VALUES (%s, %s, CASE WHEN %s THEN 0 ELSE 1 END)
+                   ON CONFLICT (board_code) DO UPDATE SET
+                   failed_checks = CASE WHEN %s THEN 0 ELSE LEAST(boards.failed_checks + 1, %s) END,
                    is_available = CASE
                        WHEN %s THEN true
-                       WHEN failed_checks + 1 >= %s THEN false
-                       ELSE is_available
+                       WHEN boards.failed_checks + 1 >= %s THEN false
+                       ELSE boards.is_available
                    END
-                   WHERE board_code = %s
                    RETURNING board_id, failed_checks""",
                 (available, BOARD_HEALTH_FAILURE_LIMIT, available, BOARD_HEALTH_FAILURE_LIMIT, board_code),
             ).fetchone()
